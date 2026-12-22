@@ -1,6 +1,11 @@
+import contextlib
+import hashlib
+import io
 import json
 import os
+import random
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,6 +28,22 @@ def build_record(sdk=0x00010000, instr=1):
 def npu_record(cfg, protocol=0x00010001):
     vals = [protocol] + [cfg[n] for n in cfgmod.CONFIG_FIELDS] + [0, 0, 0]
     return struct.pack("<8s" + "I" * len(vals), cfgmod.NPU_MAGIC, *vals)
+
+
+DESIGN = "GemminiAisaV1@" + "3f" * 32
+EXTENSION = {"revision": DESIGN, "commands": [
+    {"name": "REQUANT", "funct7": 31, "fields": [
+        {"name": "src", "reg": "rs1", "low": 0, "width": 32}, {"name": "scale", "reg": "rs1", "low": 32, "width": 32},
+        {"name": "dst", "reg": "rs2", "low": 0, "width": 32}, {"name": "rows", "reg": "rs2", "low": 32, "width": 16},
+        {"name": "relu", "reg": "rs2", "low": 48, "width": 1}]},
+    {"name": "Probe", "funct7": 38, "fields": []},
+]}
+CLASS_C = {"base": "GemminiAisaV1", "revision": DESIGN, "class": "C", "compatibleWith": []}
+VERIFIED = {**CLASS_C, "compatibleWith": ["GemminiAisaV1"]}
+
+
+def isa_record(revision, version=1):
+    return struct.pack("<8sII112s", b"DIOISA\0\0", version, len(revision), revision.encode())
 
 
 def make_elf(sections):
@@ -193,6 +214,184 @@ class Preflight(ElfCase):
         os.close(fd)
         with self.assertRaises(pf.PreflightError):
             pf.read_build_info(path)
+
+
+class ExtensionHeader(ElfCase):
+    def test_extension_adds_commands_after_the_unchanged_header(self):
+        cfg = self.cfg()
+        plain, header = cfgmod.render_header(cfg), cfgmod.render_header(cfg, cfgmod.load_extension(EXTENSION, cfg))
+        end = "#endif /* DIOLLAMA_NPU_CONFIG_H */\n"
+        self.assertTrue(plain.endswith(end) and header.startswith(plain[: -len(end)]) and header.endswith(end))
+        for line in (f'#define DIO_NPU_EXTENSION_REVISION "{DESIGN}"', "#define DIO_NPU_CMD_REQUANT 31",
+                     "#define DIO_NPU_REQUANT_ROWS_RS 2", "#define DIO_NPU_REQUANT_ROWS_LOW 32",
+                     "#define DIO_NPU_REQUANT_ROWS_WIDTH 16", "#define DIO_NPU_CMD_PROBE 38",
+                     '    __asm__ volatile(".insn r 0x7b, 3, 31, x0, %0, %1"', 'section(".diollama.isa")',
+                     "    char revision[112]; /* NUL padded (128 bytes) */", f"    1, {len(DESIGN)},", f'    "{DESIGN}",'):
+            self.assertIn(line, header)
+        self.assertEqual(pf.ISA_RECORD.size, 128)
+
+    def test_encoders_round_trip(self):
+        cfg = self.cfg()
+        fields = cfgmod.load_extension(EXTENSION, cfg)["commands"][0]["fields"]
+        rng = random.Random(16)
+        cases = [[0] * len(fields), [(1 << f["width"]) - 1 for f in fields], [1 << f["width"] for f in fields]]
+        cases += [[rng.getrandbits(f["width"] + 1) for f in fields] for _ in range(300)]
+        types = [next(f"uint{n}_t" for n in (8, 16, 32, 64) if f["width"] <= n) for f in fields]
+        calls = ["    show(dio_npu_encode_requant(" + ", ".join(f"({t})UINT64_C({v})" for t, v in zip(types, values)) + "));"
+                 for values in cases]
+        program = "\n".join([
+            "#include <stdio.h>", '#include "diollama_npu_config.h"',
+            "static void show(struct dio_npu_operands op)", "{",
+            '    printf("%llx %llx\\n", (unsigned long long)op.rs1, (unsigned long long)op.rs2);', "}",
+            "int main(void)", "{", *calls, "    show(dio_npu_encode_probe());", "    return 0;", "}", ""])
+        expected = []
+        for values in cases:
+            regs = {"rs1": 0, "rs2": 0}
+            for f, value in zip(fields, values):
+                regs[f["reg"]] |= (value & ((1 << f["width"]) - 1)) << f["low"]
+            expected.append(f"{regs['rs1']:x} {regs['rs2']:x}")
+        expected.append("0 0")
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "diollama_npu_config.h"), "w", encoding="utf-8") as fh:
+                fh.write(cfgmod.render_header(cfg, cfgmod.load_extension(EXTENSION, cfg)))
+            with open(os.path.join(tmp, "encode.c"), "w", encoding="utf-8") as fh:
+                fh.write(program)
+            for compiler, language in ((os.environ.get("HOSTCC", "cc"), "-std=c99"),
+                                       (os.environ.get("HOSTCXX", "c++"), "-std=c++11")):
+                binary = os.path.join(tmp, "encode")
+                flags = [language, "-Wall", "-Wextra", "-Werror", "-pedantic"]
+                if language == "-std=c++11":
+                    flags += ["-x", "c++"]
+                subprocess.run([compiler, *flags, "-o", binary, os.path.join(tmp, "encode.c")], check=True)
+                done = subprocess.run([binary], capture_output=True, text=True, check=True)
+                self.assertEqual(done.stdout.splitlines(), expected, compiler)
+
+    def test_extension_is_checked(self):
+        cfg = self.cfg()
+        good = EXTENSION["commands"][0]
+
+        def one(**command):
+            return {"revision": DESIGN, "commands": [{**good, **command}]}
+
+        def field(name="a", reg="rs1", low=0, width=8):
+            return {"name": name, "reg": reg, "low": low, "width": width}
+
+        for bad in ({**EXTENSION, "revision": "GemminiAisaV1"}, {**EXTENSION, "revision": "PoTALAisaV1@" + "3f" * 32},
+                    {**EXTENSION, "commands": []}, {**EXTENSION, "extra": 1}, one(funct7=2), one(funct7=126),
+                    one(funct7=128), {**EXTENSION, "commands": [good, {**good, "name": "OTHER"}]}, one(name="re-quant"),
+                    one(extra=1), one(fields=[field("int")]), one(fields=[field("uint64_t")]),
+                    one(fields=[field("dio_x")]), one(fields=[field(reg="rs3")]), one(fields=[field(low=60)]),
+                    one(fields=[field(width=0)]), one(fields=[field(), field("b", low=7, width=2)])):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                cfgmod.load_extension(bad, cfg)
+        collide = {"revision": DESIGN, "commands": [
+            {"name": "A", "funct7": 40, "fields": [field("B_C", width=1)]},
+            {"name": "A_B", "funct7": 41, "fields": [field("C", width=1)]}]}
+        for bad, symbol in ((collide, "DIO_NPU_A_B_C_RS"), (one(name="ISSUE"), "dio_npu_issue")):
+            with self.subTest(symbol=symbol), self.assertRaisesRegex(ValueError, f"{symbol} is taken"):
+                cfgmod.render_header(cfg, cfgmod.load_extension(bad, cfg))
+
+    def test_cli_renders_an_extension(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config, extension, out = (os.path.join(tmp, name) for name in ("config.json", "ext.json", "h.h"))
+            with open(config, "w", encoding="utf-8") as fh:
+                json.dump({"system": {"gemmini": GEMMINI}}, fh)
+            with open(extension, "w", encoding="utf-8") as fh:
+                json.dump(EXTENSION, fh)
+            self.assertEqual(cfgmod.main(["--config", config, "--extension", extension, "-o", out]), 0)
+            with open(out, encoding="utf-8") as fh:
+                self.assertIn(f'#define DIO_NPU_EXTENSION_REVISION "{DESIGN}"', fh.read())
+            with open(extension, "w", encoding="utf-8") as fh:
+                json.dump({**EXTENSION, "revision": "GemminiAisaV1"}, fh)
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                self.assertEqual(cfgmod.main(["--config", config, "--extension", extension, "-o", out]), 1)
+            self.assertIn("extension revision", said.getvalue())
+
+
+class IsaPreflight(ElfCase):
+    def test_base_elf_runs_on_a_verified_class_c_build(self):
+        cfg = self.cfg()
+        path = self.elf({".diollama.npu": npu_record(cfg) * 2})
+        self.assertEqual(pf.read_isa_revision(path), "GemminiAisaV1")
+        self.assertEqual(pf.check(path, False, cfg, VERIFIED),
+                         {"execution": "compatible", "elfRevision": "GemminiAisaV1", "deviceRevision": DESIGN})
+        with self.assertRaises(pf.PreflightError) as ctx:
+            pf.check(path, False, {**cfg, "dim": 16}, VERIFIED)
+        self.assertEqual((ctx.exception.field, ctx.exception.expected, ctx.exception.actual), ("dim", 32, 16))
+        with self.assertRaises(pf.PreflightError) as ctx:
+            pf.check(path, False, cfg, CLASS_C)
+        self.assertEqual((ctx.exception.field, ctx.exception.expected, ctx.exception.actual),
+                         ("isa revision", DESIGN, "GemminiAisaV1"))
+
+    def test_extension_elf_runs_only_on_its_revision(self):
+        cfg = self.cfg()
+        path = self.elf({".diollama.npu": npu_record(cfg), ".diollama.isa": isa_record(DESIGN) * 3})
+        self.assertEqual(pf.read_isa_revision(path), DESIGN)
+        self.assertEqual(pf.check(path, False, cfg, CLASS_C),
+                         {"execution": "exact", "elfRevision": DESIGN, "deviceRevision": DESIGN})
+        other = {**VERIFIED, "revision": "GemminiAisaV1@" + "0" * 64}
+        for device in (other, None):
+            with self.subTest(device=device), self.assertRaises(pf.PreflightError) as ctx:
+                pf.check(path, False, cfg, device)
+            self.assertEqual((ctx.exception.field, ctx.exception.actual), ("isa revision", DESIGN))
+
+    def test_malformed_isa_records(self):
+        npu, record = npu_record(self.cfg()), isa_record(DESIGN)
+        for sections, field in (({".diollama.isa": record}, ".diollama.npu"),
+                                ({".diollama.npu": npu, ".diollama.isa": isa_record(DESIGN, 2)}, ".diollama.isa version"),
+                                ({".diollama.npu": npu, ".diollama.isa": b"DIONPUX\0" + record[8:]}, ".diollama.isa magic"),
+                                ({".diollama.npu": npu, ".diollama.isa": isa_record("PoTALAisaV1@" + "3f" * 32)},
+                                 ".diollama.isa revision"),
+                                ({".diollama.npu": npu, ".diollama.isa": record[:-1] + b"x"}, ".diollama.isa revision"),
+                                ({".diollama.npu": npu, ".diollama.isa": record + isa_record("GemminiAisaV1@" + "0" * 64)},
+                                 ".diollama.isa")):
+            with self.subTest(field=field), self.assertRaises(pf.PreflightError) as ctx:
+                pf.read_isa_revision(self.elf(sections))
+            self.assertEqual(ctx.exception.field, field)
+
+    def test_elf_without_npu_records_runs_on_a_design_only_when_matched_to_its_build(self):
+        path = self.elf({".diollama": build_record()})
+        self.assertIsNone(pf.check(path, True, None))
+        with self.assertRaises(pf.PreflightError) as ctx:
+            pf.check(path, True, None, CLASS_C)
+        self.assertEqual(ctx.exception.field, ".diollama.npu")
+        with open(path, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+        self.assertEqual(pf.check(path, True, None, CLASS_C, digest), {
+            "execution": "legacy-compatible", "elfRevision": None, "deviceRevision": DESIGN, "elfSha256": digest})
+        for isa, granted, field in (({**CLASS_C, "class": "B"}, digest, "legacy-compatible class"),
+                                    (CLASS_C, "0" * 64, "legacy-compatible sha256")):
+            with self.subTest(field=field), self.assertRaises(pf.PreflightError) as ctx:
+                pf.check(path, True, None, isa, granted)
+            self.assertEqual(ctx.exception.field, field)
+
+    def test_isa_records_are_checked(self):
+        self.assertEqual(cfgmod.isa_record(VERIFIED), VERIFIED)
+        for bad in ({**CLASS_C, "class": "D"}, {**CLASS_C, "compatibleWith": "GemminiAisaV1"}, {**CLASS_C, "revision": ""},
+                    {key: value for key, value in CLASS_C.items() if key != "base"}, {**CLASS_C, "extra": 1}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                cfgmod.isa_record(bad)
+
+    def test_cli_records_the_execution_in_accelerator_json(self):
+        path = self.elf({".diollama.npu": npu_record(self.cfg())})
+        with tempfile.TemporaryDirectory() as tmp:
+            record, run_file = os.path.join(tmp, "isa.json"), os.path.join(tmp, "accelerator.json")
+            for name, value in ((record, VERIFIED), (run_file, {"engineSource": {"kind": "bundled"}})):
+                with open(name, "w", encoding="utf-8") as fh:
+                    json.dump(value, fh)
+            self.assertEqual(pf.main([path, "--isa-record", record, "--accelerator-json", run_file]), 0)
+            with open(run_file, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh), {"engineSource": {"kind": "bundled"}, "isa": {
+                    "execution": "compatible", "elfRevision": "GemminiAisaV1", "deviceRevision": DESIGN}})
+            with open(record, "w", encoding="utf-8") as fh:
+                json.dump(CLASS_C, fh)
+            os.unlink(run_file)
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                self.assertEqual(pf.main([path, "--isa-record", record, "--accelerator-json", run_file]), 1)
+            self.assertIn(f"isa revision: expected {DESIGN}, actual GemminiAisaV1", said.getvalue())
+            self.assertFalse(os.path.exists(run_file))
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                pf.main([path, "--legacy-sha256", "0" * 64])
 
 
 if __name__ == "__main__":

@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """ELF preflight for DioLlama runs (DioLlama SDK specification, sections 6, 7.1, 9.1).
 
-Reads the .diollama build records and the .diollama.npu profile records from
-an ELF64 little-endian binary and compares them with the runner's settings.
-Stdlib only.
+Reads the .diollama build records, the .diollama.npu profile records and the
+.diollama.isa extension records from an ELF64 little-endian binary and
+compares them with the runner's settings. On an accelerator design
+(--isa-record) it says how the ELF runs there, and --accelerator-json records
+that as the "isa" entry of the run's accelerator.json. Stdlib only.
 """
 
 import argparse
+import hashlib
+import json
 import os
+import re
 import struct
 import sys
 
@@ -19,6 +24,7 @@ BUILD_MAGIC = b"DIOLLAMA"
 BUILD_RECORD = struct.Struct("<8sII")
 NPU_RECORD_V1_0 = struct.Struct("<8s14I8x")
 NPU_RECORD = struct.Struct("<8s" + "I" * len(npu_config.RECORD_FIELDS) + "12x")
+ISA_RECORD = struct.Struct(f"<8sII{npu_config.ISA_REVISION_BYTES}s")
 
 
 class PreflightError(Exception):
@@ -86,12 +92,68 @@ def read_npu_profile(elf_path):
     return profile
 
 
-def check(elf_path, instrumentation, npu):
+def read_isa_revision(elf_path):
+    """The ISA revision the ELF is built for: its .diollama.isa record, else the base revision of
+    its .diollama.npu record, or None when it has neither."""
+    profile = read_npu_profile(elf_path)
+    rec = _records(_section_data(elf_path, ".diollama.isa"), ".diollama.isa", ISA_RECORD)
+    if profile is None:
+        if rec is not None:
+            raise PreflightError(".diollama.npu", "a profile record beside .diollama.isa", "none")
+        return None
+    base = npu_config.ISA_NAMES.get(profile["isa_revision"])
+    if base is None:
+        raise PreflightError("isa_revision", f"one of {sorted(npu_config.ISA_NAMES)}", profile["isa_revision"])
+    if rec is None:
+        return base
+    magic, version, size, text = rec
+    if magic != npu_config.ISA_MAGIC:
+        raise PreflightError(".diollama.isa magic", npu_config.ISA_MAGIC, magic)
+    if version != npu_config.ISA_RECORD_VERSION:
+        raise PreflightError(".diollama.isa version", npu_config.ISA_RECORD_VERSION, version)
+    revision = text[:size].decode("ascii", "replace")
+    if not 0 < size < len(text) or text[size:].strip(b"\0") or not revision.startswith(base + "@"):
+        raise PreflightError(".diollama.isa revision", f"a NUL-padded extension of {base}", text.rstrip(b"\0"))
+    return revision
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _legacy(elf_path, isa, legacy_sha256):
+    """The run of an ELF without NPU records on a design, which the runner matched to its build."""
+    read_isa_revision(elf_path)
+    if legacy_sha256 is None:
+        raise PreflightError(".diollama.npu", f"a profile record for {isa['revision']}", "none")
+    if isa["class"] not in ("A", "C"):
+        raise PreflightError("legacy-compatible class", "A or C", isa["class"])
+    digest = _sha256(elf_path)
+    if digest != legacy_sha256:
+        raise PreflightError("legacy-compatible sha256", legacy_sha256, digest)
+    return {"execution": "legacy-compatible", "elfRevision": None, "deviceRevision": isa["revision"],
+            "elfSha256": digest}
+
+
+def check(elf_path, instrumentation, npu, isa=None, legacy_sha256=None):
     """Raise PreflightError unless the ELF agrees with the runner.
 
     npu is the runner's effective profile (npu_config.CONFIG_FIELDS, ints) or
     None when the runner has no NPU to compare; protocol_version is not a
     runner value and is only checked for a supported major.
+
+    isa is the device's ISA revision record (npu_config.isa_record) when it runs
+    an accelerator design. The ELF must then be built for that revision or for one
+    in compatibleWith, and the result is the run's record of it: {"execution":
+    "exact" or "compatible", "elfRevision", "deviceRevision"}. An ELF without NPU
+    records runs on a class A or C design only as "legacy-compatible", when
+    legacy_sha256 is its sha256: the runner gives it after matching the ELF to the
+    build that made it. Without isa the result is None, and an ELF built for an
+    extension revision is refused.
     """
     info = read_build_info(elf_path)
     elf_on = bool(info and info["instrumentation"])
@@ -101,15 +163,38 @@ def check(elf_path, instrumentation, npu):
         raise PreflightError("sdk_version major", SUPPORTED_SDK_MAJOR, info["sdk_version"] >> 16)
     profile = read_npu_profile(elf_path)
     if profile is None:
-        return
+        return None if isa is None else _legacy(elf_path, isa, legacy_sha256)
     if profile["protocol_version"] >> 16 != SUPPORTED_SDK_MAJOR:
         raise PreflightError("protocol_version major", SUPPORTED_SDK_MAJOR, profile["protocol_version"] >> 16)
-    if npu is None:
-        return
-    for name in npu_config.CONFIG_FIELDS:
-        actual = npu.get(name)
-        if actual != profile[name]:
-            raise PreflightError(name, profile[name], "missing" if actual is None else actual)
+    if npu is not None:
+        for name in npu_config.CONFIG_FIELDS:
+            actual = npu.get(name)
+            if actual != profile[name]:
+                raise PreflightError(name, profile[name], "missing" if actual is None else actual)
+    if isa is None and _section_data(elf_path, ".diollama.isa") is None:
+        return None
+    revision = read_isa_revision(elf_path)
+    device = isa or {"revision": npu_config.ISA_NAMES[profile["isa_revision"]], "compatibleWith": []}
+    found = npu_config.execution(device, revision)
+    if found is None:
+        raise PreflightError("isa revision", " or ".join([device["revision"], *device["compatibleWith"]]), revision)
+    return None if isa is None else {"execution": found, "elfRevision": revision, "deviceRevision": isa["revision"]}
+
+
+def record_execution(path, execution):
+    """Make execution the "isa" entry of the run file at path (accelerator.json), keeping its other entries."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} does not hold a JSON object")
+    data["isa"] = execution
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, indent=1) + "\n")
+    os.replace(tmp, path)
 
 
 def main(argv=None):
@@ -117,7 +202,14 @@ def main(argv=None):
     ap.add_argument("elf")
     ap.add_argument("--instrumentation", choices=("on", "off"), help="runner setting (default: the ELF's own)")
     ap.add_argument("--npu-config", help="gem5 config.json holding the runner's effective NPU profile")
+    ap.add_argument("--isa-record", metavar="FILE", help="the device's ISA revision record (JSON) on an accelerator design")
+    ap.add_argument("--legacy-sha256", metavar="SHA256", help="accept this ELF without NPU records (the runner matched it to its build)")
+    ap.add_argument("--accelerator-json", metavar="FILE", help="record the accepted execution in this run file")
     args = ap.parse_args(argv)
+    if (args.legacy_sha256 or args.accelerator_json) and not args.isa_record:
+        ap.error("--legacy-sha256 and --accelerator-json need --isa-record")
+    if args.legacy_sha256 and not re.fullmatch(r"[0-9a-f]{64}", args.legacy_sha256):
+        ap.error("--legacy-sha256 takes 64 lowercase hex digits")
     try:
         if args.instrumentation:
             instrumentation = args.instrumentation == "on"
@@ -125,7 +217,13 @@ def main(argv=None):
             info = read_build_info(args.elf)
             instrumentation = bool(info and info["instrumentation"])
         npu = npu_config.build_config(args.npu_config) if args.npu_config else None
-        check(args.elf, instrumentation, npu)
+        isa = None
+        if args.isa_record:
+            with open(args.isa_record, encoding="utf-8") as fh:
+                isa = npu_config.isa_record(json.load(fh))
+        found = check(args.elf, instrumentation, npu, isa, args.legacy_sha256)
+        if args.accelerator_json:
+            record_execution(args.accelerator_json, found)
     except (PreflightError, ValueError, OSError) as err:
         print(f"dio_preflight: {err}", file=sys.stderr)
         return 1

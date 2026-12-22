@@ -7,8 +7,8 @@ to link, and nothing here depends on llama.cpp or ggml.
 |---|---|
 | `include/diollama.h` | measurement API: region of interest, steps, layers, spans, metrics |
 | `include/diollama_npu.h` | NPU transport for guest backends: issue, issue with response, fence |
-| `tools/dio_npu_config.py` | generates `diollama_npu_config.h` from a hardware profile |
-| `tools/dio_preflight.py` | checks an ELF's SDK records against runner settings |
+| `tools/dio_npu_config.py` | generates `diollama_npu_config.h` from a hardware profile; `--extension` adds an accelerator design's commands and ISA record |
+| `tools/dio_preflight.py` | checks an ELF's SDK records against runner settings; `--isa-record` checks it against a design's ISA revision |
 | `examples/dio_example.c` | a minimal instrumented program |
 | `tests/` | smoke test of every call (`make -C diollama-sdk/tests`) and tool tests |
 
