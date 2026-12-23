@@ -309,6 +309,15 @@ class ExtensionHeader(ElfCase):
 
 
 class IsaPreflight(ElfCase):
+    def test_isa_without_profile_is_not_a_legacy_elf(self):
+        path = self.elf({".diollama.isa": isa_record(DESIGN)})
+        with open(path, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+        for device in (None, CLASS_C):
+            with self.subTest(device=device), self.assertRaises(pf.PreflightError) as ctx:
+                pf.check(path, False, None, device, digest if device else None)
+            self.assertEqual(ctx.exception.field, ".diollama.npu")
+
     def test_base_elf_runs_on_a_verified_class_c_build(self):
         cfg = self.cfg()
         path = self.elf({".diollama.npu": npu_record(cfg) * 2})

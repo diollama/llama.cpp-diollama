@@ -127,7 +127,6 @@ def _sha256(path):
 
 def _legacy(elf_path, isa, legacy_sha256):
     """The run of an ELF without NPU records on a design, which the runner matched to its build."""
-    read_isa_revision(elf_path)
     if legacy_sha256 is None:
         raise PreflightError(".diollama.npu", f"a profile record for {isa['revision']}", "none")
     if isa["class"] not in ("A", "C"):
@@ -163,6 +162,7 @@ def check(elf_path, instrumentation, npu, isa=None, legacy_sha256=None):
         raise PreflightError("sdk_version major", SUPPORTED_SDK_MAJOR, info["sdk_version"] >> 16)
     profile = read_npu_profile(elf_path)
     if profile is None:
+        read_isa_revision(elf_path)
         return None if isa is None else _legacy(elf_path, isa, legacy_sha256)
     if profile["protocol_version"] >> 16 != SUPPORTED_SDK_MAJOR:
         raise PreflightError("protocol_version major", SUPPORTED_SDK_MAJOR, profile["protocol_version"] >> 16)
