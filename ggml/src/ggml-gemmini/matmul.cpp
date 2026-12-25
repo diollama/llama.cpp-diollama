@@ -1,4 +1,5 @@
 #include "matmul.hpp"
+#include "convert.hpp"
 #include "stage-span.hpp"
 #include "matmul/tiling.hpp"
 #include "npu_config.h"
@@ -10,38 +11,50 @@
 namespace ggml::gemmini {
 namespace {
 #if NPU_PRECISION_CODE == 0
-float element(const ggml_tensor & t, size_t k, size_t row, size_t i2, size_t i3) {
-    const char * p = static_cast<const char *>(t.data) + k*t.nb[0] + row*t.nb[1] + i2*t.nb[2] + i3*t.nb[3];
-    if (t.type == GGML_TYPE_F16) return ggml_fp16_to_fp32(*reinterpret_cast<const ggml_fp16_t *>(p));
-    return *reinterpret_cast<const float *>(p);
-}
+struct Operand {
+    float scale;
+    bool  finite;
+};
 
-float operand_scale(const ggml_tensor & t) {
-    DIO_SPAN("quant.scale");
-    double max_abs = 0.0;
+template <class T>
+Operand measure(const ggml_tensor & t) {
     const int64_t rows = t.ne[1]*t.ne[2]*t.ne[3];  // a maximum: any split of the rows gives the same
+    const auto scan = [&](auto largest) {
+        uint32_t top = 0;
 #if defined(GGML_GEMMINI_HAS_OPENMP)
-#pragma omp parallel reduction(max : max_abs)
-    {
+#pragma omp parallel reduction(max : top)
+        {
 #if DIO_EVENTS
-        DIO_SPAN(DIO_TEAM_NAME("quant.scale"));
+            DIO_SPAN(DIO_TEAM_NAME("quant.scale"));
 #endif
 #pragma omp for nowait
 #endif
-        for (int64_t r = 0; r < rows; ++r)
-            for (int64_t k = 0; k < t.ne[0]; ++k) {
-                const float x = element(t, k, r % t.ne[1], (r / t.ne[1]) % t.ne[2], r / (t.ne[1]*t.ne[2]));
-                if (std::isfinite(x)) max_abs = std::max(max_abs, std::fabs(double(x)));
+            for (int64_t r = 0; r < rows; ++r) {
+                const char * p = static_cast<const char *>(t.data) + (r % t.ne[1])*t.nb[1] +
+                                 (r / t.ne[1]) % t.ne[2] * t.nb[2] + r / (t.ne[1]*t.ne[2]) * t.nb[3];
+                top = largest(p, t.nb[0], t.ne[0], top);
             }
 #if defined(GGML_GEMMINI_HAS_OPENMP)
-    }
+        }
 #endif
-    return max_abs == 0.0 ? 1.0f : float(max_abs / 127.0);
+        return top;
+    };
+    const uint32_t top = scan(convert::largest<T>);
+    if (top < T::infinity) { return {convert::scale_of<T>(top), true}; }
+    return {convert::scale_of<T>(scan(convert::largest_finite<T>)), false};
 }
 
+Operand operand(const ggml_tensor & t) {
+    DIO_SPAN("quant.scale");
+    return t.type == GGML_TYPE_F16 ? measure<convert::F16>(t) : measure<convert::F32>(t);
+}
 
-int8_t quantize(float value, float scale) {
-    return std::isfinite(value) ? int8_t(std::lrint(std::clamp(double(value)/scale, -128.0, 127.0))) : 0;
+void quantize(ggml_type type, const Operand & by, const char * p, size_t stride, int8_t * out, size_t step, size_t n) {
+    if (type == GGML_TYPE_F16) {
+        convert::Quantizer<convert::F16>(by.scale, by.finite).row(p, stride, out, step, n);
+    } else {
+        convert::Quantizer<convert::F32>(by.scale, by.finite).row(p, stride, out, step, n);
+    }
 }
 #else
 #if defined(NPU_PRECISION_FP32)
@@ -132,8 +145,9 @@ bool mul_mat(ggml_tensor * op) {
     if (gemmini_encode_flush(&flush, &cmd) != GEMMINI_OK || gemmini_issue(transport, &cmd, nullptr) != GEMMINI_OK) { return false; }
     flush_span.end();
 #if NPU_PRECISION_CODE == 0
-    const float ws = packed ? operand_scale(w) : *static_cast<const float *>(op->src[2]->data);
-    const float xs = operand_scale(x);
+    const Operand wq = packed ? operand(w) : Operand{*static_cast<const float *>(op->src[2]->data), true};
+    const Operand xq = operand(x);
+    const float ws = wq.scale, xs = xq.scale;
     StageSpan buffers("npu.alloc");
     std::vector<int8_t> a(I*K), b(packed ? K*J : 0);
     std::vector<int32_t> c(I*J);
@@ -146,6 +160,8 @@ bool mul_mat(ggml_tensor * op) {
             const size_t head = (h3/r3)*w.ne[2] + h2/r2;
             if (packed && last != head) {
                 DIO_SPAN("quant.weights");
+                constexpr size_t line = 16;  // float32 values in a cache line
+                const char * wp = static_cast<const char *>(w.data) + h2/r2*w.nb[2] + h3/r3*w.nb[3];
 #ifdef GGML_GEMMINI_HAS_OPENMP
 #pragma omp parallel
                 {
@@ -154,8 +170,10 @@ bool mul_mat(ggml_tensor * op) {
 #endif
 #pragma omp for nowait
 #endif
-                    for (size_t k = 0; k < K; ++k) {
-                        for (size_t j = 0; j < J; ++j) { b[k*J+j] = quantize(element(w,k,j,h2/r2,h3/r3),ws); }
+                    for (size_t k = 0; k < K; k += line) {
+                        for (size_t j = 0; j < J; ++j) {
+                            quantize(w.type, wq, wp + j*w.nb[1] + k*w.nb[0], w.nb[0], b.data() + k*J + j, J, std::min(line, K - k));
+                        }
                     }
 #ifdef GGML_GEMMINI_HAS_OPENMP
                 }
@@ -163,6 +181,7 @@ bool mul_mat(ggml_tensor * op) {
                 last = head;
             }
             StageSpan quant("quant.activation");
+            const char * xp = static_cast<const char *>(x.data) + h2*x.nb[2] + h3*x.nb[3];
 #ifdef GGML_GEMMINI_HAS_OPENMP
 #pragma omp parallel
             {
@@ -172,7 +191,7 @@ bool mul_mat(ggml_tensor * op) {
 #pragma omp for nowait
 #endif
                 for (size_t i = 0; i < I; ++i) {
-                    for (size_t k = 0; k < K; ++k) { a[i*K+k] = quantize(element(x,k,i,h2,h3),xs); }
+                    quantize(x.type, xq, xp + i*x.nb[1], x.nb[0], a.data() + i*K, 1, K);
                 }
 #ifdef GGML_GEMMINI_HAS_OPENMP
             }
@@ -191,6 +210,7 @@ bool mul_mat(ggml_tensor * op) {
             issue.end();
             DIO_SPAN("npu.dequant");
             auto * out = reinterpret_cast<float *>(static_cast<char *>(op->data) + h2*op->nb[2] + h3*op->nb[3]);
+            const double factor = double(ws)*xs;  // exact: 24 bits by 24
 #ifdef GGML_GEMMINI_HAS_OPENMP
 #pragma omp parallel
             {
@@ -200,8 +220,12 @@ bool mul_mat(ggml_tensor * op) {
 #pragma omp for nowait
 #endif
                 for (size_t i = 0; i < I; ++i) {
-                    for (size_t j = 0; j < J; ++j) {
-                        out[i*J+j] = packed ? float(c[i*J+j]) * (ws*xs) : float(double(c[i*J+j])*ws*xs);
+                    const int32_t * from = c.data() + i*J;
+                    float * to = out + i*J;
+                    if (packed) {
+                        for (size_t j = 0; j < J; ++j) { to[j] = float(from[j]) * (ws*xs); }
+                    } else {
+                        for (size_t j = 0; j < J; ++j) { to[j] = float(double(from[j]) * factor); }
                     }
                 }
 #ifdef GGML_GEMMINI_HAS_OPENMP
