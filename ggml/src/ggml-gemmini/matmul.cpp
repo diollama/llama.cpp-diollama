@@ -10,6 +10,15 @@
 
 namespace ggml::gemmini {
 namespace {
+#if NPU_PRECISION_CODE != 0 || defined(GGML_GEMMINI_FP32_READOUT)
+// DMA cannot fault in pages. The NPU overwrites the entire contiguous output.
+void touch(void * data, size_t bytes) {
+    constexpr size_t page_size = 4096;
+    auto * out = static_cast<volatile unsigned char *>(data);
+    for (size_t offset = 0; offset < bytes; offset += page_size - uintptr_t(out + offset) % page_size) { out[offset] = 0; }
+}
+#endif
+
 #if NPU_PRECISION_CODE == 0
 struct Operand {
     float scale;
@@ -56,6 +65,25 @@ void quantize(ggml_type type, const Operand & by, const char * p, size_t stride,
         convert::Quantizer<convert::F32>(by.scale, by.finite).row(p, stride, out, step, n);
     }
 }
+
+#ifdef GGML_GEMMINI_FP32_READOUT
+uint32_t bits_of(float x) { return convert::bit_cast<uint32_t>(x); }
+
+// Without the stage the array would store integers here. 3 * 5 * 0.5 tells them apart.
+bool scales_to_fp32(const gemmini_transport_t * transport, const gemmini_hw_config_t & cfg) {
+    alignas(64) static int8_t a[NPU_D] = {3}, b[NPU_D] = {5};
+    alignas(64) static float c[NPU_D] = {};
+    tiling::Matmul mm;
+    mm.dim_i = mm.dim_j = mm.dim_k = 1;
+    mm.a = uintptr_t(a); mm.b = uintptr_t(b); mm.c = uintptr_t(c);
+    mm.stride_a = mm.stride_b = mm.stride_c = 1;
+    mm.full_c = true;
+    mm.a_scale_bits = mm.b_scale_bits = mm.d_scale_bits = mm.config_ex_acc_scale_bits = bits_of(1.0f);
+    mm.acc_scale_bits = bits_of(0.5f);
+    const auto tiles = tiling::select_ws_tiles(cfg, 1, 1, 1, mm.act);
+    return tiling::run_ws(transport, cfg, mm, tiles) == GEMMINI_OK && *static_cast<volatile float *>(c) == 7.5f;
+}
+#endif
 #else
 #if defined(NPU_PRECISION_FP32)
 using Input = float;
@@ -148,9 +176,17 @@ bool mul_mat(ggml_tensor * op) {
     const Operand wq = packed ? operand(w) : Operand{*static_cast<const float *>(op->src[2]->data), true};
     const Operand xq = operand(x);
     const float ws = wq.scale, xs = xq.scale;
+#ifdef GGML_GEMMINI_FP32_READOUT
+    static const bool ready = scales_to_fp32(transport, cfg);
+    if (!ready) { GGML_ABORT("GGML_GEMMINI_FP32_READOUT: this NPU does not scale full-width results to fp32"); }
+#endif
     StageSpan buffers("npu.alloc");
     std::vector<int8_t> a(I*K), b(packed ? K*J : 0);
+#ifdef GGML_GEMMINI_FP32_READOUT
+    touch(op->data, ggml_nbytes(op));
+#else
     std::vector<int32_t> c(I*J);
+#endif
 
     const size_t r2 = x.ne[2]/w.ne[2], r3 = x.ne[3]/w.ne[3];
     buffers.end();
@@ -197,19 +233,26 @@ bool mul_mat(ggml_tensor * op) {
             }
 #endif
             quant.end();
+            auto * out = reinterpret_cast<float *>(static_cast<char *>(op->data) + h2*op->nb[2] + h3*op->nb[3]);
             StageSpan issue(submit_span);
             tiling::Matmul mm;
             mm.dim_i = I; mm.dim_j = J; mm.dim_k = K;
-            mm.a = uintptr_t(a.data()); mm.b = uintptr_t(packed ? b.data() : w.data); mm.c = uintptr_t(c.data());
+            mm.a = uintptr_t(a.data()); mm.b = uintptr_t(packed ? b.data() : w.data);
             mm.stride_a = K; mm.stride_b = packed ? J : K; mm.stride_c = J;
             mm.b_transpose = !packed;
             mm.full_c = true;
             mm.a_scale_bits = mm.b_scale_bits = mm.d_scale_bits = mm.acc_scale_bits = mm.config_ex_acc_scale_bits = 0x3f800000;
+#ifdef GGML_GEMMINI_FP32_READOUT
+            mm.c = uintptr_t(out);
+            mm.acc_scale_bits = bits_of(ws*xs);
+#else
+            mm.c = uintptr_t(c.data());
+#endif
             auto tiles = tiling::select_ws_tiles(cfg, I, J, K, mm.act);
             if (tiling::run_ws(transport, cfg, mm, tiles) != GEMMINI_OK) { return false; }
             issue.end();
+#ifndef GGML_GEMMINI_FP32_READOUT
             DIO_SPAN("npu.dequant");
-            auto * out = reinterpret_cast<float *>(static_cast<char *>(op->data) + h2*op->nb[2] + h3*op->nb[3]);
             const double factor = double(ws)*xs;  // exact: 24 bits by 24
 #ifdef GGML_GEMMINI_HAS_OPENMP
 #pragma omp parallel
@@ -231,6 +274,7 @@ bool mul_mat(ggml_tensor * op) {
 #ifdef GGML_GEMMINI_HAS_OPENMP
             }
 #endif
+#endif
         }
     }
 #else
@@ -246,15 +290,7 @@ bool mul_mat(ggml_tensor * op) {
 #endif
     std::vector<Input> a(I*K), b(stage_b ? b_rows_padded*(packed ? J : K) : 0);
     std::vector<float> c(direct ? 0 : I*J);
-    if (direct) {
-        // DMA cannot fault in pages. The NPU overwrites the entire contiguous output.
-        constexpr size_t page_size = 4096;
-        auto * out = static_cast<volatile unsigned char *>(op->data);
-        const size_t bytes = ggml_nbytes(op);
-        for (size_t offset = 0; offset < bytes; offset += page_size - uintptr_t(out + offset) % page_size) {
-            out[offset] = 0;
-        }
-    }
+    if (direct) { touch(op->data, ggml_nbytes(op)); }
     const size_t r2 = x.ne[2]/w.ne[2], r3 = x.ne[3]/w.ne[3];
     buffers.end();
     if (!packed && stage_b) {
