@@ -1,3 +1,6 @@
+#ifdef GEMMINI_LAYOUT_HEADER
+#include <stdio.h>
+#endif
 #include "gemmini_command.h"
 #include "gemmini_isa.h"
 
@@ -14,7 +17,21 @@
 #ifdef GEMMINI_LAYOUT_HEADER
 #define HOLDS_(slot, low, width, fixed, v) \
     ((slot) < 0 ? (uint64_t) (v) == (uint64_t) (fixed) : (width) > 63 || ((uint64_t) (v) >> ((width) & 63)) == 0)
-#define HOLDS(...) HOLDS_(__VA_ARGS__) /* at, value */
+#define HOLDS(at, v) (HOLDS_(at, v) || too_large(#at, (uint64_t) (v), at))
+
+/* The design is at fault, not the program: name the field. */
+static int too_large(const char *at, uint64_t value, int slot, unsigned low, unsigned width, uint64_t fixed) {
+    const char *field = at + sizeof("GEMMINI_AT_") - 1;
+    (void) low;
+    if (slot < 0) {
+        fprintf(stderr, "error: this design always sends %s as %llu, and the program needs %llu\n", field,
+                (unsigned long long) fixed, (unsigned long long) value);
+    } else {
+        fprintf(stderr, "error: this design has %u bits for %s, and the program needs 0x%llx in it\n", width, field,
+                (unsigned long long) value);
+    }
+    return 0;
+}
 #else
 #define HOLDS(...) 1
 #endif
