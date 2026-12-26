@@ -180,8 +180,8 @@ def build_config(config_path=None, overrides=None):
 def isa_record(value):
     """Check a device's ISA revision record {base, revision, class, compatibleWith}; return it.
 
-    Class D revisions run no ELF. compatibleWith lists the revisions whose ELFs the device
-    runs besides its own: only a build of this revision that passed the base regression gate
+    Class D revisions run no ELF, and class E ones only those built for them. compatibleWith
+    lists the revisions whose ELFs the device runs besides its own: only a build of this revision that passed the base regression gate
     lists one (section 7.1), so the record comes from that build, never from an ELF.
     """
     keys = ("base", "revision", "class", "compatibleWith")
@@ -190,10 +190,12 @@ def isa_record(value):
     base, revision, category, compatible = (value[key] for key in keys)
     if not all(isinstance(name, str) and name for name in (base, revision)):
         raise ValueError("ISA record base and revision must be names")
-    if category not in ("A", "B", "C"):
-        raise ValueError(f"ISA record class {category!r}: ELFs run on class A, B or C revisions only")
+    if category not in ("A", "B", "C", "E"):
+        raise ValueError(f"ISA record class {category!r}: ELFs run on class A, B, C or E revisions only")
     if not isinstance(compatible, list) or not all(isinstance(name, str) and name for name in compatible):
         raise ValueError("ISA record compatibleWith must list revision names")
+    if category == "E" and compatible:
+        raise ValueError("a class E revision encodes base commands its own way: no other revision's ELFs run on it")
     return {"base": base, "revision": revision, "class": category, "compatibleWith": list(compatible)}
 
 

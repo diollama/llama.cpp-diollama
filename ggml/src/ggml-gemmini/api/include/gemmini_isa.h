@@ -17,25 +17,15 @@
 #define GEMMINI_XCUSTOM 3
 #define GEMMINI_OPCODE  0x7bu
 
-/* funct7 values (GemminiISA.scala). */
-#define GEMMINI_FUNCT_CONFIG                   0
-#define GEMMINI_FUNCT_MVIN2                    1
-#define GEMMINI_FUNCT_MVIN                     2
-#define GEMMINI_FUNCT_MVOUT                    3
-#define GEMMINI_FUNCT_COMPUTE_PRELOADED        4
-#define GEMMINI_FUNCT_COMPUTE_ACCUMULATE       5
-#define GEMMINI_FUNCT_PRELOAD                  6
-#define GEMMINI_FUNCT_FLUSH                    7
-#define GEMMINI_FUNCT_LOOP_WS                  8
-#define GEMMINI_FUNCT_LOOP_WS_CONFIG_BOUNDS    9
-#define GEMMINI_FUNCT_LOOP_WS_CONFIG_ADDRS_AB  10
-#define GEMMINI_FUNCT_LOOP_WS_CONFIG_ADDRS_DC  11
-#define GEMMINI_FUNCT_LOOP_WS_CONFIG_STRIDES_AB 12
-#define GEMMINI_FUNCT_LOOP_WS_CONFIG_STRIDES_DC 13
-#define GEMMINI_FUNCT_MVIN3                    14
-#define GEMMINI_FUNCT_COUNTER                  126
+/* funct7 values (GemminiISA.scala) and the bits of each operand field: the base's, or those
+ * of the design this is built for. */
+#ifdef GEMMINI_LAYOUT_HEADER
+#include GEMMINI_LAYOUT_HEADER
+#else
+#include "gemmini_layout.h"
+#endif
 
-/* CONFIG rs1[1:0] sub-command. */
+/* CONFIG sub-command, its `kind` field. */
 #define GEMMINI_CONFIG_EX   0
 #define GEMMINI_CONFIG_LD   1
 #define GEMMINI_CONFIG_ST   2
@@ -50,10 +40,6 @@
 #define GEMMINI_ACT_IGELU     3
 #define GEMMINI_ACT_SOFTMAX   4
 
-/* rs operand packing: {rows[63:48], cols[47:32], local address[31:0]}. */
-#define GEMMINI_ADDR_LEN       32
-#define GEMMINI_COLS_SHIFT     GEMMINI_ADDR_LEN
-#define GEMMINI_ROWS_SHIFT     (GEMMINI_ADDR_LEN + 16)
 #define GEMMINI_ROWS_COLS_MAX  0xffffu
 
 /* Local address (LocalAddr.scala). */

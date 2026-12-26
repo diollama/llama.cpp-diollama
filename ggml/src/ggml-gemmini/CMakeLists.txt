@@ -3,6 +3,10 @@ ggml_add_backend_library(ggml-gemmini
     api/encode.c api/gemmini.c api/validate.c api/counter.c api/transport/rocc.c)
 target_compile_features(ggml-gemmini PRIVATE cxx_std_17)
 target_include_directories(ggml-gemmini PRIVATE api/include ${CMAKE_CURRENT_BINARY_DIR})
+# Command bits of a design, in place of api/include/gemmini_layout.h.
+if(NPU_LAYOUT_HEADER)
+    target_compile_definitions(ggml-gemmini PRIVATE GEMMINI_LAYOUT_HEADER="${NPU_LAYOUT_HEADER}")
+endif()
 include(${CMAKE_CURRENT_SOURCE_DIR}/../../../cmake/ggml-gemmini-config.cmake)
 if(GGML_GEMMINI_FP32_READOUT)
     if(NOT NPU_PRECISION_CODE EQUAL 0)

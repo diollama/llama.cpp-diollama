@@ -368,7 +368,10 @@ class IsaPreflight(ElfCase):
             digest = hashlib.sha256(fh.read()).hexdigest()
         self.assertEqual(pf.check(path, True, None, CLASS_C, digest), {
             "execution": "legacy-compatible", "elfRevision": None, "deviceRevision": DESIGN, "elfSha256": digest})
+        self.assertEqual(pf.check(path, True, None, {**CLASS_C, "class": "E"}, digest), {
+            "execution": "exact", "elfRevision": DESIGN, "deviceRevision": DESIGN, "elfSha256": digest})
         for isa, granted, field in (({**CLASS_C, "class": "B"}, digest, "legacy-compatible class"),
+                                    ({**CLASS_C, "class": "E"}, "0" * 64, "legacy-compatible sha256"),
                                     (CLASS_C, "0" * 64, "legacy-compatible sha256")):
             with self.subTest(field=field), self.assertRaises(pf.PreflightError) as ctx:
                 pf.check(path, True, None, isa, granted)
@@ -376,7 +379,7 @@ class IsaPreflight(ElfCase):
 
     def test_isa_records_are_checked(self):
         self.assertEqual(cfgmod.isa_record(VERIFIED), VERIFIED)
-        for bad in ({**CLASS_C, "class": "D"}, {**CLASS_C, "compatibleWith": "GemminiAisaV1"}, {**CLASS_C, "revision": ""},
+        for bad in ({**CLASS_C, "class": "D"}, {**VERIFIED, "class": "E"}, {**CLASS_C, "compatibleWith": "GemminiAisaV1"}, {**CLASS_C, "revision": ""},
                     {key: value for key, value in CLASS_C.items() if key != "base"}, {**CLASS_C, "extra": 1}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 cfgmod.isa_record(bad)

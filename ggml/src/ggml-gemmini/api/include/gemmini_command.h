@@ -16,6 +16,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "gemmini_isa.h"
 #include "gemmini_types.h"
 
 #ifdef __cplusplus
@@ -99,7 +100,8 @@ typedef struct gemmini_flush_desc {
     bool skip; /* rs1[0] */
 } gemmini_flush_desc_t;
 
-/* One LOOP_WS: five LOOP_WS_CONFIG_* commands followed by LOOP_WS. */
+/* One LOOP_WS: the commands that set it up, then the one that starts it, which are
+ * GEMMINI_LOOP_WS_COMMANDS together (gemmini_layout.h; 5 and 1 in the base's encoding). */
 typedef struct gemmini_loop_ws_desc {
     uint32_t i, j, k;             /* tiles of DIM, 16 bits each */
     uint32_t pad_i, pad_j, pad_k; /* elements missing from the last tile */
@@ -115,8 +117,6 @@ typedef struct gemmini_loop_ws_desc {
     uint32_t b_spad_id;  /* rs1[17:16] */
     bool     is_resadd;
 } gemmini_loop_ws_desc_t;
-
-#define GEMMINI_LOOP_WS_COMMANDS 6
 
 typedef enum gemmini_counter_op {
     GEMMINI_COUNTER_OP_READ,           /* returns the slot value */

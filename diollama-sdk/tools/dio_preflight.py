@@ -129,11 +129,14 @@ def _legacy(elf_path, isa, legacy_sha256):
     """The run of an ELF without NPU records on a design, which the runner matched to its build."""
     if legacy_sha256 is None:
         raise PreflightError(".diollama.npu", f"a profile record for {isa['revision']}", "none")
-    if isa["class"] not in ("A", "C"):
-        raise PreflightError("legacy-compatible class", "A or C", isa["class"])
+    if isa["class"] not in ("A", "C", "E"):
+        raise PreflightError("legacy-compatible class", "A, C or E", isa["class"])
     digest = _sha256(elf_path)
     if digest != legacy_sha256:
         raise PreflightError("legacy-compatible sha256", legacy_sha256, digest)
+    if isa["class"] == "E":  # the build it was matched to is one for this revision's command bits
+        return {"execution": "exact", "elfRevision": isa["revision"], "deviceRevision": isa["revision"],
+                "elfSha256": digest}
     return {"execution": "legacy-compatible", "elfRevision": None, "deviceRevision": isa["revision"],
             "elfSha256": digest}
 
@@ -149,9 +152,9 @@ def check(elf_path, instrumentation, npu, isa=None, legacy_sha256=None):
     an accelerator design. The ELF must then be built for that revision or for one
     in compatibleWith, and the result is the run's record of it: {"execution":
     "exact" or "compatible", "elfRevision", "deviceRevision"}. An ELF without NPU
-    records runs on a class A or C design only as "legacy-compatible", when
-    legacy_sha256 is its sha256: the runner gives it after matching the ELF to the
-    build that made it. Without isa the result is None, and an ELF built for an
+    records runs on a class A or C design only as "legacy-compatible", and on a class E
+    one as "exact", when legacy_sha256 is its sha256: the runner gives it after matching
+    the ELF to the build that made it, for class E one with the design's command bits. Without isa the result is None, and an ELF built for an
     extension revision is refused.
     """
     info = read_build_info(elf_path)
