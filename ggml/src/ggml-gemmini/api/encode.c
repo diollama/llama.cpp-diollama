@@ -60,9 +60,9 @@ static void set_command(gemmini_command_t *command, uint32_t funct, uint64_t rs1
     command->rs2   = rs2;
 }
 
-/* One of the two operands of a command: a row count, a column count and a local address. */
-#define OPERAND(slot, at_rows, rows, at_cols, cols, at_addr, addr) \
-    (PUT(slot, at_rows, rows) | PUT(slot, at_cols, cols) | PUT_ADDR(slot, at_addr, addr))
+/* One of the two operands of a command: a row count, a column count and a local address, given as what
+ * PUT_ADDR makes of it: the name of an address would be expanded on its way through here. */
+#define OPERAND(slot, at_rows, rows, at_cols, cols, addr) (PUT(slot, at_rows, rows) | PUT(slot, at_cols, cols) | addr)
 
 static int rows_cols_fit(uint32_t rows, uint32_t cols) {
     return rows <= GEMMINI_ROWS_COLS_MAX && cols <= GEMMINI_ROWS_COLS_MAX;
@@ -112,7 +112,7 @@ int gemmini_funct_has_response(uint32_t funct) {
 
 #define TRANSFER_SLOT(at, slot) \
     (PUT(slot, at##_DRAM_ADDR, desc->dram_addr) | \
-     OPERAND(slot, at##_ROWS, desc->rows, at##_COLS, desc->cols, at##_LOCAL_ADDR, desc->local_addr))
+     OPERAND(slot, at##_ROWS, desc->rows, at##_COLS, desc->cols, PUT_ADDR(slot, at##_LOCAL_ADDR, desc->local_addr)))
 #define TRANSFER(at, funct) \
     ENCODED(command, funct, HOLDS(at##_DRAM_ADDR, desc->dram_addr) && HOLDS_ADDR(at##_LOCAL_ADDR, desc->local_addr) && \
             HOLDS(at##_ROWS, desc->rows) && HOLDS(at##_COLS, desc->cols), TRANSFER_SLOT(at, 0), TRANSFER_SLOT(at, 1))
@@ -144,9 +144,9 @@ gemmini_status_t gemmini_encode_preload(const gemmini_preload_desc_t *desc, gemm
     }
 #define PRELOAD_SLOT(slot) \
     (OPERAND(slot, GEMMINI_AT_PRELOAD_B_ROWS, desc->bd_rows, GEMMINI_AT_PRELOAD_B_COLS, desc->bd_cols, \
-             GEMMINI_AT_PRELOAD_B_ADDR, desc->bd_addr) | \
+             PUT_ADDR(slot, GEMMINI_AT_PRELOAD_B_ADDR, desc->bd_addr)) | \
      OPERAND(slot, GEMMINI_AT_PRELOAD_C_ROWS, desc->c_rows, GEMMINI_AT_PRELOAD_C_COLS, desc->c_cols, \
-             GEMMINI_AT_PRELOAD_C_ADDR, desc->c_addr))
+             PUT_ADDR(slot, GEMMINI_AT_PRELOAD_C_ADDR, desc->c_addr)))
     return ENCODED(command, GEMMINI_FUNCT_PRELOAD,
                    HOLDS(GEMMINI_AT_PRELOAD_B_ROWS, desc->bd_rows) && HOLDS(GEMMINI_AT_PRELOAD_B_COLS, desc->bd_cols) &&
                        HOLDS_ADDR(GEMMINI_AT_PRELOAD_B_ADDR, desc->bd_addr) && HOLDS(GEMMINI_AT_PRELOAD_C_ROWS, desc->c_rows) &&
@@ -159,8 +159,8 @@ gemmini_status_t gemmini_encode_compute(const gemmini_compute_desc_t *desc, gemm
         return GEMMINI_ERR_INVALID_ARGUMENT;
     }
 #define COMPUTE_SLOT(at, slot) \
-    (OPERAND(slot, at##_A_ROWS, desc->a_rows, at##_A_COLS, desc->a_cols, at##_A_ADDR, desc->a_addr) | \
-     OPERAND(slot, at##_D_ROWS, desc->bd_rows, at##_D_COLS, desc->bd_cols, at##_D_ADDR, desc->bd_addr))
+    (OPERAND(slot, at##_A_ROWS, desc->a_rows, at##_A_COLS, desc->a_cols, PUT_ADDR(slot, at##_A_ADDR, desc->a_addr)) | \
+     OPERAND(slot, at##_D_ROWS, desc->bd_rows, at##_D_COLS, desc->bd_cols, PUT_ADDR(slot, at##_D_ADDR, desc->bd_addr)))
 #define COMPUTE(at, funct) \
     ENCODED(command, funct, HOLDS(at##_A_ROWS, desc->a_rows) && HOLDS(at##_A_COLS, desc->a_cols) && \
             HOLDS_ADDR(at##_A_ADDR, desc->a_addr) && HOLDS(at##_D_ROWS, desc->bd_rows) && \
