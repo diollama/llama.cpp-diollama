@@ -35,6 +35,18 @@ static int too_large(const char *at, uint64_t value, int slot, unsigned low, uns
 #else
 #define HOLDS(...) 1
 #endif
+/* A local address: one field, or in a design that has it in pieces each of them (_EACH). */
+#ifdef GEMMINI_ADDRESSES_SPLIT
+#define PIECE(v, from, bits) ((uint64_t) (v) >> (from) & (((uint64_t) 1 << (bits)) - 1))
+#define PUT_PIECE(slot, v, from, bits, at) | PUT(slot, at, PIECE(v, from, bits))
+#define PUT_ADDR(slot, at, v) ((uint64_t) 0 at##_EACH(PUT_PIECE, slot, v))
+#define HOLDS_PIECE(slot, v, from, bits, at) \
+    && (HOLDS_(at, PIECE(v, from, bits)) || too_large(#at, PIECE(v, from, bits), at))
+#define HOLDS_ADDR(at, v) (1 at##_EACH(HOLDS_PIECE, 0, v))
+#else
+#define PUT_ADDR PUT
+#define HOLDS_ADDR HOLDS
+#endif
 /* A field no caller sets is sent as 0. */
 #define SENT_AS_ZERO_(slot, low, width, fixed) ((slot) >= 0 || (fixed) == 0)
 #define SENT_AS_ZERO(at) _Static_assert(SENT_AS_ZERO_(at), "the encoder sends 0 in " #at)
@@ -50,7 +62,7 @@ static void set_command(gemmini_command_t *command, uint32_t funct, uint64_t rs1
 
 /* One of the two operands of a command: a row count, a column count and a local address. */
 #define OPERAND(slot, at_rows, rows, at_cols, cols, at_addr, addr) \
-    (PUT(slot, at_rows, rows) | PUT(slot, at_cols, cols) | PUT(slot, at_addr, addr))
+    (PUT(slot, at_rows, rows) | PUT(slot, at_cols, cols) | PUT_ADDR(slot, at_addr, addr))
 
 static int rows_cols_fit(uint32_t rows, uint32_t cols) {
     return rows <= GEMMINI_ROWS_COLS_MAX && cols <= GEMMINI_ROWS_COLS_MAX;
@@ -102,7 +114,7 @@ int gemmini_funct_has_response(uint32_t funct) {
     (PUT(slot, at##_DRAM_ADDR, desc->dram_addr) | \
      OPERAND(slot, at##_ROWS, desc->rows, at##_COLS, desc->cols, at##_LOCAL_ADDR, desc->local_addr))
 #define TRANSFER(at, funct) \
-    ENCODED(command, funct, HOLDS(at##_DRAM_ADDR, desc->dram_addr) && HOLDS(at##_LOCAL_ADDR, desc->local_addr) && \
+    ENCODED(command, funct, HOLDS(at##_DRAM_ADDR, desc->dram_addr) && HOLDS_ADDR(at##_LOCAL_ADDR, desc->local_addr) && \
             HOLDS(at##_ROWS, desc->rows) && HOLDS(at##_COLS, desc->cols), TRANSFER_SLOT(at, 0), TRANSFER_SLOT(at, 1))
 
 gemmini_status_t gemmini_encode_mvin(const gemmini_mvin_desc_t *desc, gemmini_command_t *command) {
@@ -137,8 +149,8 @@ gemmini_status_t gemmini_encode_preload(const gemmini_preload_desc_t *desc, gemm
              GEMMINI_AT_PRELOAD_C_ADDR, desc->c_addr))
     return ENCODED(command, GEMMINI_FUNCT_PRELOAD,
                    HOLDS(GEMMINI_AT_PRELOAD_B_ROWS, desc->bd_rows) && HOLDS(GEMMINI_AT_PRELOAD_B_COLS, desc->bd_cols) &&
-                       HOLDS(GEMMINI_AT_PRELOAD_B_ADDR, desc->bd_addr) && HOLDS(GEMMINI_AT_PRELOAD_C_ROWS, desc->c_rows) &&
-                       HOLDS(GEMMINI_AT_PRELOAD_C_COLS, desc->c_cols) && HOLDS(GEMMINI_AT_PRELOAD_C_ADDR, desc->c_addr),
+                       HOLDS_ADDR(GEMMINI_AT_PRELOAD_B_ADDR, desc->bd_addr) && HOLDS(GEMMINI_AT_PRELOAD_C_ROWS, desc->c_rows) &&
+                       HOLDS(GEMMINI_AT_PRELOAD_C_COLS, desc->c_cols) && HOLDS_ADDR(GEMMINI_AT_PRELOAD_C_ADDR, desc->c_addr),
                    PRELOAD_SLOT(0), PRELOAD_SLOT(1));
 }
 
@@ -151,8 +163,8 @@ gemmini_status_t gemmini_encode_compute(const gemmini_compute_desc_t *desc, gemm
      OPERAND(slot, at##_D_ROWS, desc->bd_rows, at##_D_COLS, desc->bd_cols, at##_D_ADDR, desc->bd_addr))
 #define COMPUTE(at, funct) \
     ENCODED(command, funct, HOLDS(at##_A_ROWS, desc->a_rows) && HOLDS(at##_A_COLS, desc->a_cols) && \
-            HOLDS(at##_A_ADDR, desc->a_addr) && HOLDS(at##_D_ROWS, desc->bd_rows) && \
-            HOLDS(at##_D_COLS, desc->bd_cols) && HOLDS(at##_D_ADDR, desc->bd_addr), COMPUTE_SLOT(at, 0), COMPUTE_SLOT(at, 1))
+            HOLDS_ADDR(at##_A_ADDR, desc->a_addr) && HOLDS(at##_D_ROWS, desc->bd_rows) && \
+            HOLDS(at##_D_COLS, desc->bd_cols) && HOLDS_ADDR(at##_D_ADDR, desc->bd_addr), COMPUTE_SLOT(at, 0), COMPUTE_SLOT(at, 1))
 #if GEMMINI_COMPUTE_ALIKE
     return COMPUTE(GEMMINI_AT_COMPUTE, desc->accumulate ? GEMMINI_FUNCT_COMPUTE_ACCUMULATE : GEMMINI_FUNCT_COMPUTE_PRELOADED);
 #else
